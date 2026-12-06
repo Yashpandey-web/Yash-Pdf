@@ -147,6 +147,118 @@
     } finally { button.disabled = images.length===0; button.innerHTML = original; }
   }
 
+
+  // PDF toolkit helpers. All operations run locally; no file is uploaded.
+  const toolStatus = (message) => { $("toolStatus").textContent = message; };
+  const toolBusy = (button, busy, label) => { button.disabled = busy; if (busy) { button.dataset.label = button.textContent; button.textContent = label; } else { button.textContent = button.dataset.label || label; } };
+  const downloadBlob = (blob, name) => {
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a"); anchor.href = url; anchor.download = name;
+    document.body.appendChild(anchor); anchor.click(); anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
+  const chosenPdf = (id) => $(id).files && $(id).files[0];
+  if (window.pdfjsLib) window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+
+  $("mergeInput").addEventListener("change", () => {
+    const files = Array.from($("mergeInput").files || []);
+    $("mergeHint").textContent = files.length ? `${files.length} PDF file${files.length === 1 ? "" : "s"} selected.` : "Choose 2 or more PDF files.";
+  });
+  $("mergeButton").addEventListener("click", async () => {
+    const button = $("mergeButton"), files = Array.from($("mergeInput").files || []);
+    if (files.length < 2) { toolStatus("Select at least two PDF files to merge."); return; }
+    if (!window.PDFLib) { toolStatus("The PDF merge library could not load. Refresh and try again."); return; }
+    toolBusy(button, true, "Merging…");
+    try {
+      const merged = await PDFLib.PDFDocument.create();
+      for (let i = 0; i < files.length; i++) {
+        toolStatus(`Reading ${files[i].name} (${i + 1}/${files.length})…`);
+        const source = await PDFLib.PDFDocument.load(await files[i].arrayBuffer());
+        const pages = await merged.copyPages(source, source.getPageIndices());
+        pages.forEach(page => merged.addPage(page));
+      }
+      const bytes = await merged.save({ useObjectStreams: true });
+      downloadBlob(new Blob([bytes], { type: "application/pdf" }), "merged-document.pdf");
+      toolStatus(`Done — ${files.length} PDFs merged into ${merged.getPageCount()} pages (${formatBytes(bytes.length)}).`);
+    } catch (error) {
+      console.error(error); toolStatus("Merge failed. One of the PDFs may be damaged or password-protected.");
+    } finally { toolBusy(button, false, "Merge documents →"); }
+  });
+
+  async function renderPdfPages(file, scale, quality, onPage) {
+    if (!window.pdfjsLib) throw new Error("The PDF rendering library did not load. Refresh and try again.");
+    const task = window.pdfjsLib.getDocument({ data: await file.arrayBuffer() });
+    const documentPdf = await task.promise;
+    for (let pageNo = 1; pageNo <= documentPdf.numPages; pageNo++) {
+      toolStatus(`Processing page ${pageNo} of ${documentPdf.numPages}…`);
+      const page = await documentPdf.getPage(pageNo);
+      const base = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.floor(viewport.width)); canvas.height = Math.max(1, Math.floor(viewport.height));
+      const context = canvas.getContext("2d", { alpha: false });
+      context.fillStyle = "#ffffff"; context.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: context, viewport }).promise;
+      const data = canvas.toDataURL("image/jpeg", quality);
+      await onPage({ data, width: base.width, height: base.height, canvas });
+      canvas.width = 1; canvas.height = 1;
+      page.cleanup();
+    }
+    await documentPdf.destroy();
+    return documentPdf.numPages;
+  }
+
+  $("compressButton").addEventListener("click", async () => {
+    const button = $("compressButton"), file = chosenPdf("compressInput");
+    if (!file) { toolStatus("Choose a PDF file to compress first."); return; }
+    if (!window.jspdf || !window.pdfjsLib) { toolStatus("PDF tools are still loading. Refresh and try again."); return; }
+    toolBusy(button, true, "Compressing…");
+    try {
+      const { jsPDF } = window.jspdf;
+      const scale = Number($("compressLevel").value);
+      const quality = scale >= 1.3 ? 0.82 : scale >= 1 ? 0.68 : 0.48;
+      let output = null, count = 0;
+      count = await renderPdfPages(file, scale, quality, async page => {
+        const dimensions = [page.width, page.height];
+        if (!output) output = new jsPDF({ orientation: dimensions[0] > dimensions[1] ? "landscape" : "portrait", unit: "pt", format: dimensions, compress: true });
+        else output.addPage(dimensions, dimensions[0] > dimensions[1] ? "landscape" : "portrait");
+        output.addImage(page.data, "JPEG", 0, 0, dimensions[0], dimensions[1], undefined, "FAST");
+      });
+      const blob = output.output("blob");
+      downloadBlob(blob, `${safeName(file.name)}-compressed.pdf`);
+      const delta = file.size ? Math.round((1 - blob.size / file.size) * 100) : 0;
+      toolStatus(`Done — ${count} pages rebuilt. ${formatBytes(file.size)} → ${formatBytes(blob.size)} (${delta >= 0 ? `${delta}% smaller` : `${Math.abs(delta)}% larger`}).`);
+    } catch (error) {
+      console.error(error); toolStatus(error && error.name === "PasswordException" ? "This PDF is password-protected. Unlock it before compressing." : (error.message || "Compression failed. Try another PDF."));
+    } finally { toolBusy(button, false, "Compress PDF →"); }
+  });
+
+  $("protectButton").addEventListener("click", async () => {
+    const button = $("protectButton"), file = chosenPdf("protectInput"), password = $("protectPassword").value;
+    if (!file) { toolStatus("Choose a PDF file to protect first."); return; }
+    if (password.length < 6) { toolStatus("Use an opening password with at least 6 characters."); $("protectPassword").focus(); return; }
+    if (!window.PDFDocument || !window.pdfjsLib) { toolStatus("The PDF protection libraries could not load. Refresh and try again."); return; }
+    toolBusy(button, true, "Encrypting…");
+    try {
+      let doc = null, pages = 0;
+      pages = await renderPdfPages(file, 1.45, 0.88, async page => {
+        const width = page.width, height = page.height;
+        if (!doc) doc = new window.PDFDocument({ autoFirstPage: false, size: [width, height], userPassword: password, ownerPassword: `${password}-owner-${(crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random())}`, pdfVersion: "1.7", permissions: { printing: "highResolution", copying: false, modifying: false, annotating: false } });
+        doc.addPage({ size: [width, height], margin: 0 });
+        doc.image(page.data, 0, 0, { width, height });
+      });
+      const chunks = await new Promise((resolve, reject) => {
+        const parts = []; doc.on("data", chunk => parts.push(chunk)); doc.on("end", () => resolve(parts)); doc.on("error", reject); doc.end();
+      });
+      const blob = new Blob(chunks, { type: "application/pdf" });
+      downloadBlob(blob, `${safeName(file.name)}-protected.pdf`);
+      toolStatus(`Done — encrypted ${pages} pages. The PDF will ask for the opening password. Store it somewhere safe.`);
+      $("protectPassword").value = "";
+    } catch (error) {
+      console.error(error); toolStatus(error && error.name === "PasswordException" ? "This source PDF is already password-protected. Unlock it before protecting it again." : (error.message || "Could not encrypt this PDF. Try another file."));
+    } finally { toolBusy(button, false, "Protect PDF →"); }
+  });
+
   $("themeToggle").addEventListener("click", () => {
     document.body.classList.toggle("dark");
     $("themeIcon").textContent = document.body.classList.contains("dark") ? "☀" : "☾";
